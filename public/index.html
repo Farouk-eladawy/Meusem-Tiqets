@@ -507,16 +507,8 @@
         }
 
         async function startWithConstraints(cameraConfig, scanConfig) {
-            const resolution = {
-                width: { ideal: 1280 },
-                height: { ideal: 720 }
-            };
-            const camera = typeof cameraConfig === "string"
-                ? { deviceId: { exact: cameraConfig }, ...resolution }
-                : { ...cameraConfig, ...resolution };
-
             await html5QrCode.start(
-                camera,
+                cameraConfig,
                 scanConfig,
                 onScanSuccess,
                 () => {}
