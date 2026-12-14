@@ -120,6 +120,11 @@
     <script>
         let html5QrCode;
         let isScanningPaused = false;
+        let nativeScanTimer = null;
+        let nativeScanBusy = false;
+        let nativeDetector = null;
+        let nativeSupportsCode128 = false;
+        let zxingReader = null;
         let lastScannedCode = null;
         let audioContext = null;
         let systemStarted = false;
@@ -199,7 +204,7 @@
             activeTypeLabel.textContent = `جاري المسح لجدول: ${typeName}`;
             if (scanHint) {
                 scanHint.textContent = ticketType === 'Nmec'
-                    ? 'تذكرة الحضارة: وجّه الكاميرا نحو الباركود الخطي واجعله أفقياً داخل الإطار.'
+                    ? 'تذكرة الحضارة: قرّب الباركود حتى تملأ خطوطه الإطار، واجعله أفقياً.'
                     : 'قم بتوجيه الكاميرا نحو كود QR أو الباركود الموجود على التذكرة.';
             }
             activeTypeLabel.classList.remove('text-amber-700');
@@ -633,8 +638,14 @@
 
         async function improveBackCameraFocus() {
             if (!html5QrCode || !html5QrCode.applyVideoConstraints) return;
+            await delay(400);
             try {
-                await delay(700);
+                await html5QrCode.applyVideoConstraints({
+                    width: { ideal: 1920 },
+                    height: { ideal: 1080 }
+                });
+            } catch (e) {}
+            try {
                 await html5QrCode.applyVideoConstraints({
                     focusMode: 'continuous',
                     advanced: [{ focusMode: 'continuous' }]
@@ -642,6 +653,145 @@
             } catch (e) {
                 // بعض الأجهزة لا تدعم focusMode — نتجاهل
             }
+        }
+
+        function stopNativeBarcodeScan() {
+            if (nativeScanTimer) {
+                clearTimeout(nativeScanTimer);
+                nativeScanTimer = null;
+            }
+        }
+
+        async function prepareNativeDetector() {
+            if (!('BarcodeDetector' in window)) return null;
+            try {
+                const supported = typeof BarcodeDetector.getSupportedFormats === 'function'
+                    ? await BarcodeDetector.getSupportedFormats()
+                    : ['qr_code', 'code_128'];
+                const formats = ['qr_code', 'code_128'].filter((format) => supported.includes(format));
+                if (!formats.length) return null;
+                nativeSupportsCode128 = formats.includes('code_128');
+                return new BarcodeDetector({ formats });
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function loadZxingLibrary() {
+            if (window.ZXing) return Promise.resolve(true);
+            return new Promise((resolve) => {
+                const script = document.createElement('script');
+                script.src = 'https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js';
+                script.onload = () => resolve(!!window.ZXing);
+                script.onerror = () => resolve(false);
+                document.head.appendChild(script);
+            });
+        }
+
+        function prepareZxingReader() {
+            if (!window.ZXing) return null;
+            try {
+                const hints = new Map();
+                hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
+                    ZXing.BarcodeFormat.QR_CODE,
+                    ZXing.BarcodeFormat.CODE_128
+                ]);
+                hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+                const reader = new ZXing.MultiFormatReader();
+                reader.setHints(hints);
+                return reader;
+            } catch (e) {
+                return null;
+            }
+        }
+
+        function drawVideoForDecode(video, rotation) {
+            const canvas = drawVideoForDecode.canvas || (drawVideoForDecode.canvas = document.createElement('canvas'));
+            const ctx = drawVideoForDecode.ctx || (drawVideoForDecode.ctx = canvas.getContext('2d', { willReadFrequently: true }));
+            const scale = Math.min(1, 1600 / Math.max(video.videoWidth, video.videoHeight));
+            const width = Math.max(1, Math.round(video.videoWidth * scale));
+            const height = Math.max(1, Math.round(video.videoHeight * scale));
+            const quarterTurn = rotation % 180 !== 0;
+            canvas.width = quarterTurn ? height : width;
+            canvas.height = quarterTurn ? width : height;
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            if (rotation === 90) {
+                ctx.translate(canvas.width, 0);
+                ctx.rotate(Math.PI / 2);
+            } else if (rotation === 270) {
+                ctx.translate(0, canvas.height);
+                ctx.rotate(-Math.PI / 2);
+            }
+            ctx.drawImage(video, 0, 0, width, height);
+            return canvas;
+        }
+
+        function readZxingCanvas(canvas) {
+            if (!zxingReader || !window.ZXing) return '';
+            const sources = [
+                (source) => new ZXing.HybridBinarizer(source),
+                (source) => new ZXing.GlobalHistogramBinarizer(source)
+            ];
+            for (const makeBinarizer of sources) {
+                try {
+                    const source = new ZXing.HTMLCanvasElementLuminanceSource(canvas);
+                    const result = zxingReader.decode(new ZXing.BinaryBitmap(makeBinarizer(source)));
+                    zxingReader.reset();
+                    return (result && result.getText && result.getText()) || '';
+                } catch (e) {
+                    try { zxingReader.reset(); } catch (err) {}
+                }
+            }
+            return '';
+        }
+
+        async function detectFullFrame(video) {
+            if (nativeDetector) {
+                try {
+                    const codes = await nativeDetector.detect(video);
+                    if (codes && codes.length) return codes[0].rawValue || '';
+                } catch (e) {
+                    try {
+                        const codes = await nativeDetector.detect(drawVideoForDecode(video, 0));
+                        if (codes && codes.length) return codes[0].rawValue || '';
+                    } catch (err) {}
+                }
+            }
+
+            if (!zxingReader) return '';
+            detectFullFrame.step += 1;
+            if (nativeSupportsCode128 && detectFullFrame.step % 3 !== 0) return '';
+            const rotation = detectFullFrame.step % 2 === 0 ? 0 : 90;
+            return readZxingCanvas(drawVideoForDecode(video, rotation));
+        }
+        detectFullFrame.step = 0;
+
+        async function startNativeBarcodeScan() {
+            stopNativeBarcodeScan();
+            const detectorReady = prepareNativeDetector();
+            const zxingReady = loadZxingLibrary();
+            nativeDetector = await detectorReady;
+            if (await zxingReady) zxingReader = prepareZxingReader();
+
+            const tick = async () => {
+                const video = document.querySelector('#reader video');
+                if (!video || video.readyState < 2 || !video.videoWidth || isScanningPaused || nativeScanBusy) {
+                    nativeScanTimer = setTimeout(tick, 250);
+                    return;
+                }
+
+                nativeScanBusy = true;
+                let text = '';
+                try {
+                    text = await detectFullFrame(video);
+                } catch (e) {}
+                nativeScanBusy = false;
+
+                if (text) onScanSuccess(text);
+                nativeScanTimer = setTimeout(tick, text ? 800 : 200);
+            };
+
+            nativeScanTimer = setTimeout(tick, 500);
         }
 
         async function startSystem() {
@@ -664,6 +814,7 @@
                 unlockAudio();
 
                 systemStarted = true;
+                startNativeBarcodeScan();
             } catch (err) {
                 console.error('فشل طلب الأذونات أو تشغيل الكاميرا:', err);
                 startScreen.classList.remove('hidden');
