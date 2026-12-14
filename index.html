@@ -109,7 +109,7 @@
         <!-- النتيجة والحالة -->
         <div id="status-container" class="hidden text-center p-4 rounded-lg mt-4 transition-all duration-300">
             <p id="status-message" class="font-semibold text-lg"></p>
-            <p id="scanned-code" class="text-sm font-mono mt-2 bg-white bg-opacity-50 inline-block px-3 py-1 rounded"></p>
+            <p id="scanned-code" dir="ltr" class="text-sm font-mono mt-2 bg-white bg-opacity-50 inline-block px-3 py-1 rounded" style="direction:ltr; unicode-bidi:isolate;"></p>
         </div>
 
         <div class="mt-4 text-center">
@@ -126,6 +126,9 @@
         let nativeSupportsCode128 = false;
         let zxingReader = null;
         let lastScannedCode = null;
+        let confirmCode = '';
+        let confirmHits = 0;
+        let confirmTimer = null;
         let audioContext = null;
         let systemStarted = false;
         let selectedTicketType = null;
@@ -444,10 +447,46 @@
             return detailMsg ? `${base}: ${detailMsg}` : `${base}، أعد المسح`;
         }
 
-        // عند التقاط كود QR بنجاح
+        function normalizeTicketCode(value) {
+            return String(value || '')
+                .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
+                .replace(/\s+/g, '')
+                .trim()
+                .toUpperCase();
+        }
+
+        function isValidTicketCode(code) {
+            return /^1[0-9A-Z]{13}$/.test(code);
+        }
+
+        function considerScan(rawText) {
+            const code = normalizeTicketCode(rawText);
+            if (!isValidTicketCode(code) || isScanningPaused) return;
+            if (code === lastScannedCode) return;
+
+            if (code === confirmCode) {
+                confirmHits += 1;
+            } else {
+                confirmCode = code;
+                confirmHits = 1;
+            }
+
+            if (confirmTimer) clearTimeout(confirmTimer);
+            confirmTimer = setTimeout(() => {
+                confirmCode = '';
+                confirmHits = 0;
+            }, 1200);
+
+            if (confirmHits < 2) return;
+            confirmCode = '';
+            confirmHits = 0;
+            onScanSuccess(code);
+        }
+
+        // عند التقاط كود صحيح مرتين متتاليتين
         async function onScanSuccess(decodedText) {
-            const ticketCode = String(decodedText || '').trim();
-            if (!ticketCode || isScanningPaused) return;
+            const ticketCode = normalizeTicketCode(decodedText);
+            if (!isValidTicketCode(ticketCode) || isScanningPaused) return;
 
             if (ticketCode === lastScannedCode) return;
 
@@ -515,7 +554,7 @@
             await html5QrCode.start(
                 cameraConfig,
                 scanConfig,
-                onScanSuccess,
+                considerScan,
                 () => {}
             );
         }
@@ -787,7 +826,7 @@
                 } catch (e) {}
                 nativeScanBusy = false;
 
-                if (text) onScanSuccess(text);
+                if (text) considerScan(text);
                 nativeScanTimer = setTimeout(tick, text ? 800 : 200);
             };
 
